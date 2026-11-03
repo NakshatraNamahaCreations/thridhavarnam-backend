@@ -202,15 +202,24 @@ async function createShiprocketOrder(order) {
 }
 
 // In-memory tracking cache. Shiprocket statuses change on the order of
-// minutes/hours, not seconds, so a 60s TTL is plenty — and it protects
-// the admin orders page (which fetches tracking for every order in the
-// list on every poll) from hammering Shiprocket's rate-limited API.
-const TRACK_CACHE_TTL_MS = 60 * 1000
+// hours (pickup → in-transit → out-for-delivery → delivered), so a long
+// TTL is both safe and necessary — the admin orders page polls every
+// 60s and we must not translate that into a 60s Shiprocket poll per
+// shipment or we trip their rate limit.
+const TRACK_CACHE_TTL_MS = 10 * 60 * 1000
 const _trackCache = new Map() // key → { data, at }
 
 function _trackCacheKey({ awbCode, shipmentId }) {
   return awbCode ? `awb:${awbCode}` : `ship:${shipmentId}`
 }
+
+// Global 429 cool-down. Shiprocket rate-limits per account, so a single
+// 429 is a signal to back off on EVERY tracking call until the window
+// elapses. During the cool-down we serve stale cache entries where we
+// have them and throw a soft error otherwise — the controller already
+// soft-fails individual tracking failures.
+let _trackCooldownUntil = 0
+const TRACK_COOLDOWN_MS = 2 * 60 * 1000
 
 // Fetch live tracking for a shipment. Prefers the AWB endpoint (richer
 // activity log once the courier has picked it up); falls back to the
@@ -234,6 +243,16 @@ async function trackShipment({ awbCode, shipmentId }) {
     return cached.data
   }
 
+  // Under global 429 cool-down — serve a stale cache entry if we have
+  // one, otherwise throw so the controller soft-fails this row. Either
+  // way we skip the upstream call so the window can clear.
+  if (Date.now() < _trackCooldownUntil) {
+    if (cached) return cached.data
+    const err = new Error('Shiprocket track skipped: rate-limit cool-down active')
+    err.status = 429
+    throw err
+  }
+
   const path = awbCode
     ? `/courier/track/awb/${encodeURIComponent(awbCode)}`
     : `/courier/track/shipment/${encodeURIComponent(shipmentId)}`
@@ -255,6 +274,13 @@ async function trackShipment({ awbCode, shipmentId }) {
       data = await call(token)
     } else {
       const status = err.response?.status
+      // A 429 means we've exhausted the account's rate limit — open a
+      // global cool-down so we stop making it worse for every other
+      // tracking call (and for createShiprocketOrder / cancel, which
+      // share the same quota).
+      if (status === 429) {
+        _trackCooldownUntil = Date.now() + TRACK_COOLDOWN_MS
+      }
       const body = err.response?.data
       const detail = typeof body === 'string' ? body : JSON.stringify(body || {}).slice(0, 300)
       const wrapped = new Error(`Shiprocket track ${status || 'error'}: ${detail || err.message}`)

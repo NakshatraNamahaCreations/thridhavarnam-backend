@@ -1,6 +1,7 @@
-const { Order, Payment, Product } = require('../models')
+const { Order, Payment } = require('../models')
 const { nextId, initials, today } = require('../utils/genId')
-const { trackShipment, cancelShiprocketOrder } = require('../services/shiprocket')
+const { trackShipment } = require('../services/shiprocket')
+const { restoreInventory, cancelOrder } = require('../services/orderCancel')
 
 // Map a free-form Shiprocket status string to our 5-step tracker index.
 // Mirrors the mapping used by the storefront's thank-you tracker so
@@ -56,7 +57,14 @@ exports.tracking = async (req, res) => {
     ? idsParam.split(',').map((s) => s.trim()).filter(Boolean)
     : null
 
-  const query = idFilter ? { id: { $in: idFilter } } : {}
+  // Terminal-state orders never change — polling Shiprocket for them
+  // just burns the rate limit. Delivered + cancelled are reported from
+  // their stored internal status (handled below) without an upstream
+  // call. The admin can still explicitly request them via ?ids=.
+  const query = idFilter
+    ? { id: { $in: idFilter } }
+    : { status: { $nin: ['delivered', 'cancelled'] } }
+
   // Pull just the fields we need — the full Order record is heavy and
   // we're potentially iterating every row in the DB.
   const orders = await Order.find(query, {
@@ -113,7 +121,12 @@ exports.tracking = async (req, res) => {
           cancelled: step === -1,
         }
       } catch (err) {
-        console.warn('[orders/tracking] shiprocket track failed for', o.id, err.message)
+        // 429 cool-down is a known, expected state — the service is
+        // deliberately skipping Shiprocket calls to let the quota
+        // recover. Logging every skipped row drowns the console.
+        if (err.status !== 429) {
+          console.warn('[orders/tracking] shiprocket track failed for', o.id, err.message)
+        }
         // Soft-fail — leave this order out of the results map so the
         // admin UI keeps showing the stored internal status for it.
       }
@@ -123,41 +136,6 @@ exports.tracking = async (req, res) => {
   await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()))
 
   res.json({ tracking: results })
-}
-
-// Reverse the inventory impact of a storefront order: restock every line
-// item, decrement sold (clamped at 0 so we never go negative), flip
-// status back to 'active' if restock pulls it out of out_of_stock, and
-// clear the `inventoryApplied` flag so a subsequent cancel/delete can't
-// roll back a second time. Idempotent: a no-op if the flag is already
-// false (admin-created order, legacy data, or already-rolled-back).
-async function restoreInventory(order) {
-  if (!order || !order.inventoryApplied) return
-  const items = Array.isArray(order.lineItems) ? order.lineItems : []
-  for (const it of items) {
-    const productId = String(it.productId || '').trim()
-    const qty = Math.max(1, Number(it.qty) || 1)
-    if (!productId) continue
-    try {
-      const updated = await Product.findOneAndUpdate(
-        { id: productId },
-        { $inc: { stock: qty, sold: -qty } },
-        { new: true },
-      )
-      if (updated) {
-        const patch = {}
-        if (typeof updated.sold === 'number' && updated.sold < 0) patch.sold = 0
-        if (updated.status === 'out_of_stock' && (updated.stock || 0) > 0) patch.status = 'active'
-        if (Object.keys(patch).length) {
-          await Product.updateOne({ id: productId }, { $set: patch })
-        }
-      }
-    } catch (e) {
-      console.warn('[orders] inventory restore failed for', productId, e.message)
-    }
-  }
-  // Flip the flag off so a later delete-after-cancel is a no-op.
-  await Order.updateOne({ id: order.id }, { $set: { inventoryApplied: false } })
 }
 
 exports.create = async (req, res) => {
@@ -210,43 +188,9 @@ exports.update = async (req, res) => {
     d.status === 'cancelled' && prev.status !== 'cancelled'
 
   if (transitionedToCancelled) {
-    // 1. Restore inventory (idempotent — only runs when applied).
-    if (order.inventoryApplied) await restoreInventory(order)
-
-    // 2. Propagate the cancel to Shiprocket. We do NOT fail the admin's
-    // PUT if Shiprocket rejects the cancel — the order is already
-    // cancelled on our side and the admin needs that persisted. Any
-    // upstream error is stashed on shiprocket.error so it's visible
-    // in the order record.
-    const srOrderId = order?.shiprocket?.orderId
-    if (srOrderId) {
-      try {
-        await cancelShiprocketOrder(srOrderId)
-        await Order.updateOne(
-          { id: req.params.id },
-          {
-            $set: {
-              'shiprocket.status': 'cancelled',
-              'shiprocket.error': '',
-              'shiprocket.pushedAt': new Date(),
-            },
-          },
-        )
-      } catch (err) {
-        console.warn('[orders] shiprocket cancel failed for', order.id, err.message)
-        await Order.updateOne(
-          { id: req.params.id },
-          {
-            $set: {
-              'shiprocket.error': `cancel failed: ${(err.message || 'unknown').slice(0, 480)}`,
-            },
-          },
-        )
-      }
-    }
-
+    await cancelOrder(order)
     // Re-read so the response reflects both the inventory flag reset
-    // and any shiprocket-subdoc changes.
+    // and any shiprocket-subdoc changes made inside cancelOrder.
     const fresh = await Order.findOne({ id: req.params.id })
     return res.json(fresh || order)
   }

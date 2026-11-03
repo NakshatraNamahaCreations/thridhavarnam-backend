@@ -69,7 +69,7 @@ exports.verify = async (req, res) => {
     await Payment.create({
       id: await nextId(Payment, 'PAY-'),
       orderId,
-      customer: req.body.customer || '',
+      customer: String(req.body.customer || '').trim(),
       avatar: req.body.avatar || '',
       amount,
       method: (req.body.method || 'Razorpay'),

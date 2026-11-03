@@ -1,6 +1,7 @@
 const { Payment, Order } = require('../models')
 const { nextId, today } = require('../utils/genId')
 const { getClient: getRazorpay } = require('./razorpayController')
+const { cancelOrder } = require('../services/orderCancel')
 
 exports.list = async (_req, res) => {
   res.json(await Payment.find().sort({ createdAt: -1 }))
@@ -66,7 +67,21 @@ exports.refund = async (req, res) => {
   if (razorpayRefundId) payment.razorpayRefundId = razorpayRefundId
   await payment.save()
 
-  if (payment.orderId)
-    await Order.findOneAndUpdate({ id: payment.orderId }, { payment: 'refunded', status: 'cancelled' })
+  // Mirror the refund onto the linked order and run the same cancel
+  // side-effects the admin cancel path uses — restore inventory and
+  // cancel the Shiprocket shipment — so a refund doesn't silently
+  // leave stock drifted or a package still in transit. cancelOrder is
+  // idempotent, so re-refunding an already-cancelled order is safe.
+  if (payment.orderId) {
+    const prev = await Order.findOne({ id: payment.orderId })
+    const order = await Order.findOneAndUpdate(
+      { id: payment.orderId },
+      { payment: 'refunded', status: 'cancelled' },
+      { new: true },
+    )
+    if (order && prev && prev.status !== 'cancelled') {
+      await cancelOrder(order)
+    }
+  }
   res.json(payment)
 }

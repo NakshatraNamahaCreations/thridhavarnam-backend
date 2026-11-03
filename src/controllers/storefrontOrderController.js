@@ -86,7 +86,39 @@ exports.place = async (req, res) => {
   const d = req.body || {}
 
   const clientOrderId = String(d.id || '').trim()
-  const id = clientOrderId || (await nextId(Order, 'ORD-'))
+  const rpPaymentId = (d.razorpay && d.razorpay.paymentId) || ''
+
+  // Idempotency: a retry of the same checkout (same client-generated id
+  // AND same Razorpay paymentId, or same email for COD) returns the
+  // existing order without re-creating anything. Without this, a client
+  // retry after a timeout crashes on the Order.id unique-index with a
+  // duplicate-key error — the exact failure mode that leaves customers
+  // with a captured payment but no backend order record.
+  let collision = false
+  if (clientOrderId) {
+    const existing = await Order.findOne({ id: clientOrderId }).lean()
+    if (existing) {
+      const existingRpId = (existing.razorpay && existing.razorpay.paymentId) || ''
+      const sameOwner = rpPaymentId
+        ? existingRpId === rpPaymentId
+        : String(existing.email || '').toLowerCase() === String(d.email || '').toLowerCase()
+      if (sameOwner) {
+        return res.json({
+          id: existing.id,
+          status: existing.status,
+          payment: existing.payment,
+          shiprocket: existing.shiprocket || null,
+          idempotent: true,
+        })
+      }
+      // Rare: same id, different owner (client id collision). Fall
+      // through — mint a server-side id so we don't duplicate-key.
+      collision = true
+      console.warn('[storefront-order] client id collision for', clientOrderId, '— minting server id')
+    }
+  }
+
+  const id = (!collision && clientOrderId) || (await nextId(Order, 'ORD-'))
   const customer = String(d.customer || '').trim()
   const address = d.address || {}
   const items = Array.isArray(d.lineItems) ? d.lineItems : []
@@ -181,18 +213,41 @@ exports.place = async (req, res) => {
   }
 
   // Mirror the paid state into the Payments ledger so the admin
-  // Payments page stays consistent.
+  // Payments page stays consistent. For Razorpay checkouts the
+  // /razorpay/verify step has already inserted a Payment row (with
+  // razorpayPaymentId but an empty orderId, since the order hadn't
+  // been placed yet) — link that existing row to the order instead
+  // of inserting a duplicate. Only fall back to creating a new row
+  // for non-Razorpay paths (e.g. COD) or if verify's row is missing.
   if (paid) {
-    await Payment.create({
-      id: await nextId(Payment, 'PAY-'),
-      orderId: id,
-      customer,
-      avatar: orderDoc.avatar,
-      amount: orderDoc.amount,
-      method: (payMethod || 'Razorpay').toUpperCase(),
-      status: 'paid',
-      date: orderDoc.date,
-    })
+    const rpPaymentId = d.razorpay && d.razorpay.paymentId
+    const method = (payMethod || 'Razorpay').toUpperCase()
+    const linked = rpPaymentId
+      ? await Payment.findOneAndUpdate(
+          { razorpayPaymentId: rpPaymentId },
+          {
+            orderId: id,
+            customer,
+            avatar: orderDoc.avatar,
+            amount: orderDoc.amount,
+            method,
+            date: orderDoc.date,
+          },
+          { new: true },
+        )
+      : null
+    if (!linked) {
+      await Payment.create({
+        id: await nextId(Payment, 'PAY-'),
+        orderId: id,
+        customer,
+        avatar: orderDoc.avatar,
+        amount: orderDoc.amount,
+        method,
+        status: 'paid',
+        date: orderDoc.date,
+      })
+    }
   }
 
   // Best-effort customer roll-up so the admin Customers page reflects
@@ -521,7 +576,11 @@ exports.listTracking = async (req, res) => {
           cancelled: step === -1,
         }
       } catch (err) {
-        console.warn('[storefront/tracking] shiprocket track failed for', o.id, err.message)
+        // 429 cool-down is a known, expected state — the service is
+        // deliberately skipping upstream calls. Don't flood the log.
+        if (err.status !== 429) {
+          console.warn('[storefront/tracking] shiprocket track failed for', o.id, err.message)
+        }
         results[o.id] = {
           step: 0,
           currentStatus: fallbackCurrentStatus(o),
