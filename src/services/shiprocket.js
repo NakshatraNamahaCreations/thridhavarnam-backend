@@ -94,7 +94,7 @@ function buildPayload(order) {
     payment_method: 'Prepaid',
     shipping_charges: Number(order.shippingFee) || 0,
     total_discount: Number(order.discount) || 0,
-    sub_total: Number(order.total) || Number(order.amount) || 0,
+    sub_total: Number(order.subtotal) || Number(order.total) || Number(order.amount) || 0,
     length: DEFAULTS.lengthCm,
     breadth: DEFAULTS.breadthCm,
     height: DEFAULTS.heightCm,
@@ -128,8 +128,6 @@ async function createShiprocketOrder(order) {
     throw err
   }
 
-  // One-line diagnostic so ops can see what we're sending without
-  // dumping the full payload (which contains PII).
   console.log(
     '[shiprocket] createOrder',
     order.id,
@@ -140,16 +138,17 @@ async function createShiprocketOrder(order) {
     `items=${payload.order_items.length}`,
     `total=${payload.sub_total}`,
   )
+  console.log(`[shiprocket] >>> REQUEST ${order.id} ${BASE}/orders/create/adhoc`)
+  console.log(JSON.stringify(payload, null, 2))
+  console.log(`[shiprocket] >>> END REQUEST ${order.id}`)
 
   const send = async (bearer) => {
     const { data } = await axios.post(`${BASE}/orders/create/adhoc`, payload, {
       headers: { Authorization: `Bearer ${bearer}` },
     })
-    // Log the raw response so we can tell WHY an order might not show
-    // in the Shiprocket "New" tab — often the response is 2xx but
-    // Shiprocket returns { status: 1, message: 'Wrong Pickup ...' }
-    // instead of order_id/shipment_id.
-    console.log('[shiprocket] response for', order.id, JSON.stringify(data).slice(0, 500))
+    console.log(`[shiprocket] <<< RESPONSE ${order.id}`)
+    console.log(JSON.stringify(data, null, 2))
+    console.log(`[shiprocket] <<< END RESPONSE ${order.id}`)
     return data
   }
 
@@ -192,6 +191,9 @@ async function createShiprocketOrder(order) {
     }
     const status = err.response?.status
     const body = err.response?.data
+    console.log(`[shiprocket] <<< ERROR RESPONSE ${order.id} status=${status || 'network'}`)
+    console.log(typeof body === 'string' ? body : JSON.stringify(body || { message: err.message }, null, 2))
+    console.log(`[shiprocket] <<< END ERROR RESPONSE ${order.id}`)
     const detail = typeof body === 'string' ? body : JSON.stringify(body || {}).slice(0, 300)
     const msg = `Shiprocket ${status || 'error'}: ${detail || err.message}`
     const wrapped = new Error(msg)
