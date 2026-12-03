@@ -10,9 +10,9 @@ const BASE = 'https://apiv2.shiprocket.in/v1/external'
 // are cm — matching Shiprocket's API expectations.
 const DEFAULTS = {
   weightKg: 0.5,
-  lengthCm: 25,
-  breadthCm: 20,
-  heightCm: 5,
+  lengthCm: 40,
+  breadthCm: 24,
+  heightCm: 8,
 }
 
 // Cached bearer token — Shiprocket tokens live ~10 days. Refresh on

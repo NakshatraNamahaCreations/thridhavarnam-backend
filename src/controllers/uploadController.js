@@ -1,50 +1,54 @@
-const { cloudinary, isConfigured } = require('../config/cloudinary')
+const crypto = require('crypto')
+const { isConfigured, uploadBuffer } = require('../config/bunny')
 
-// MIME types we leave in their original format on Cloudinary:
-//   - svg: converting to raster WebP would lose scalability
-//   - webp: already WebP
-//   - gif: animated frames would need animated-webp handling; conservative
-// Everything else (jpeg/png/heic/avif/…) is converted to WebP on ingest.
-const SKIP_CONVERT = new Set(['image/svg+xml', 'image/webp', 'image/gif'])
+// Maps the uploaded file's MIME type to a safe file extension. Bunny
+// Storage is a dumb object store — it serves whatever extension you
+// give the path, so getting this right matters for browsers that sniff
+// by extension (and for the CDN's Content-Type header on delivery).
+const MIME_TO_EXT = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/svg+xml': 'svg',
+  'image/avif': 'avif',
+  'image/heic': 'heic',
+}
 
 // POST /api/upload
-// multipart/form-data with field name "file". Streams the file buffer
-// (held in memory by multer) directly to Cloudinary and returns the
-// secure_url the admin panel then stores on the product.
-exports.uploadOne = (req, res) => {
+// multipart/form-data with field name "file". Streams the buffer
+// (held in memory by multer) straight to Bunny Storage under
+// `uploads/<yyyy>/<mm>/<random>.<ext>` and returns the CDN URL the
+// admin panel then stores on the product.
+exports.uploadOne = async (req, res) => {
   if (!isConfigured()) {
     return res
       .status(500)
-      .json({ message: 'Cloudinary is not configured on the server' })
+      .json({ message: 'Bunny Storage is not configured on the server' })
   }
   if (!req.file) {
     return res.status(400).json({ message: 'No file provided (field: "file")' })
   }
 
-  // Convert JPG/PNG uploads to WebP at ingest so the stored asset — and
-  // every delivery URL that doesn't go through Cloudinary's f_auto
-  // transformation — is already the compact format.
-  const uploadOptions = { resource_type: 'image' }
-  if (!SKIP_CONVERT.has(req.file.mimetype || '')) {
-    uploadOptions.format = 'webp'
-    uploadOptions.quality = 'auto:good'
-  }
+  const mime = req.file.mimetype || 'application/octet-stream'
+  const ext = MIME_TO_EXT[mime] || 'bin'
+  const now = new Date()
+  const yyyy = String(now.getUTCFullYear())
+  const mm = String(now.getUTCMonth() + 1).padStart(2, '0')
+  const id = crypto.randomBytes(12).toString('hex')
+  const path = `uploads/${yyyy}/${mm}/${id}.${ext}`
 
-  const stream = cloudinary.uploader.upload_stream(
-    uploadOptions,
-    (err, result) => {
-      if (err) {
-        return res.status(502).json({ message: err.message || 'Upload failed' })
-      }
-      res.json({
-        url: result.secure_url,
-        publicId: result.public_id,
-        width: result.width,
-        height: result.height,
-        bytes: result.bytes,
-        format: result.format,
-      })
-    },
-  )
-  stream.end(req.file.buffer)
+  try {
+    const url = await uploadBuffer(path, req.file.buffer, mime)
+    return res.json({
+      url,
+      path,
+      bytes: req.file.size,
+      format: ext,
+    })
+  } catch (err) {
+    const status = err?.response?.status
+    const message = err?.response?.data?.Message || err?.message || 'Upload failed'
+    return res.status(status && status >= 400 && status < 600 ? 502 : 502).json({ message })
+  }
 }
