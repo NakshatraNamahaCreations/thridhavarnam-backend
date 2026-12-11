@@ -36,7 +36,21 @@ function sanitizeImages(input) {
 
 // Fields omitted from the list endpoint — they're only needed on the
 // product detail page and are the heaviest part of each document.
-const LIST_EXCLUDE = { _id: 0, __v: 0, styleTips: 0, fitTips: 0, shippingReturns: 0, faqs: 0, description: 0 }
+// `images: $slice 1` keeps only the first gallery entry: the storefront's
+// getProductHero() falls back to images[0].url when `image` is empty, so
+// we can't drop images[] entirely, but the full gallery (up to 12 URLs
+// per doc) is only needed on the PDP / edit modal — both of which fetch
+// the single doc via /products/:id separately.
+const LIST_EXCLUDE = {
+  _id: 0,
+  __v: 0,
+  styleTips: 0,
+  fitTips: 0,
+  shippingReturns: 0,
+  faqs: 0,
+  description: 0,
+  images: { $slice: 1 },
+}
 
 exports.list = async (_req, res) => {
   // lean() returns plain JS objects, skipping Mongoose document hydration.
@@ -139,4 +153,15 @@ exports.restock = async (req, res) => {
 exports.remove = async (req, res) => {
   await Product.findOneAndDelete({ id: req.params.id })
   res.json({ ok: true })
+}
+
+// Live cart inventory: POST bypasses public GET caches.
+exports.availability = async (req, res) => {
+  const ids = req.body?.ids
+  if (!Array.isArray(ids) || ids.length > 200 || ids.some(id => typeof id !== 'string' || !id || id.length > 100)) {
+    return res.status(400).json({ message: 'Invalid product IDs' })
+  }
+  res.set('Cache-Control', 'no-store')
+  const rows = await Product.find({ id: { $in: ids } }, LIST_EXCLUDE).lean()
+  res.json(rows.map(p => ({ ...p, stock: p.status === 'active' ? p.stock : 0 })))
 }

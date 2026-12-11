@@ -38,6 +38,13 @@ function stepToInternalStatus(step) {
   return 'pending'
 }
 
+// Forward-only rank used to decide whether a live Shiprocket status
+// should be persisted back to Order.status. We only ever move an order
+// forward in the pipeline — never regress — and we never auto-cancel
+// from a tracking poll (cancellation has side effects like inventory
+// restore + a Shiprocket cancel call, which must stay manual).
+const STATUS_RANK = { pending: 0, processing: 1, shipped: 2, delivered: 3 }
+
 exports.list = async (_req, res) => {
   res.json(await Order.find().sort({ createdAt: -1 }))
 }
@@ -111,14 +118,33 @@ exports.tracking = async (req, res) => {
       try {
         const tr = await trackShipment({ awbCode: sr.awbCode, shipmentId: sr.shipmentId })
         const step = mapShiprocketStatusToStep(tr.status)
+        const internalStatus = stepToInternalStatus(step)
         results[o.id] = {
           step,
           currentStatus: tr.status || 'Confirmed',
-          internalStatus: stepToInternalStatus(step),
+          internalStatus,
           courier: tr.courier || sr.courier || '',
           awbCode: tr.awbCode || sr.awbCode || '',
           source: 'shiprocket',
           cancelled: step === -1,
+        }
+
+        // Persist forward-progress transitions back to the stored
+        // status so the admin's chip counts stay in sync even for
+        // orders that aren't on the currently-visible page. Skips
+        // cancellation (handled manually) and no-op / regression
+        // transitions. Fire-and-forget so a slow Mongo write doesn't
+        // extend the admin response.
+        const oldRank = STATUS_RANK[o.status]
+        const newRank = STATUS_RANK[internalStatus]
+        if (
+          internalStatus !== 'cancelled' &&
+          Number.isInteger(newRank) &&
+          Number.isInteger(oldRank) &&
+          newRank > oldRank
+        ) {
+          Order.updateOne({ id: o.id }, { $set: { status: internalStatus } })
+            .catch((e) => console.warn('[orders/tracking] persist status failed for', o.id, e.message))
         }
       } catch (err) {
         // 429 cool-down is a known, expected state — the service is

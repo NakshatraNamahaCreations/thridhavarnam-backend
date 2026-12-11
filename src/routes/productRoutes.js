@@ -9,6 +9,7 @@ const c = require('../controllers/productController')
 router.get('/', ah(c.list))
 router.get('/:id', ah(c.getOne))
 
+router.post('/availability', ah(c.availability))
 router.post('/', auth, ah(c.create))
 router.post('/bulk', auth, ah(c.bulkCreate))
 router.put('/:id', auth, ah(c.update))
