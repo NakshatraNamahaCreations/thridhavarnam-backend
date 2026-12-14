@@ -63,6 +63,7 @@ function startServer() {
   const compression = require('compression')
   const cors = require('cors')
   const morgan = require('morgan')
+  const rateLimit = require('express-rate-limit')
   const connectDB = require('./config/db')
   const { seedIfEmpty } = require('./seed')
   const errorHandler = require('./middleware/error')
@@ -111,6 +112,40 @@ app.use(
   const logAll = DEV || process.env.LOG_REQUESTS === '1'
   app.use(morgan(logAll ? 'dev' : 'combined', { skip: (_req, res) => !logAll && res.statusCode < 400 }))
   app.use(invalidateOnWrite)
+
+  // ── Rate limiting ────────────────────────────────────────────────────
+  // Protects the public API surface from scrapers that would otherwise
+  // enumerate /api/products + /api/products/:id and harvest every image
+  // URL for the catalogue. Authenticated admin traffic (JWT in the
+  // Authorization header) skips the limit so legitimate editing bursts
+  // aren't throttled. Counters are per-worker (cluster-forked) so the
+  // effective ceiling is limit * WORKERS — fine for the goal of stopping
+  // single-IP scrapers; a Redis-backed store can be layered later if
+  // cross-worker consistency is needed.
+  const isAuthenticated = (req) => Boolean(req.headers.authorization)
+  const publicApiLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 120, // per IP per minute — fits a shopper browsing hard, blocks a scraper
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    skip: (req) => req.method === 'OPTIONS' || isAuthenticated(req),
+    handler: (_req, res) =>
+      res.status(429).json({ message: 'Too many requests. Slow down and try again shortly.' }),
+  })
+  // Login brute-force gets a much tighter window. Deliberately keyed by
+  // IP + attempted email so a shared-IP user mistyping their password
+  // doesn't lock other accounts out; `keyGenerator` combines both.
+  const loginLimiter = rateLimit({
+    windowMs: 5 * 60_000,
+    limit: 10,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    keyGenerator: (req) => `${req.ip}:${String(req.body?.email || '').toLowerCase()}`,
+    handler: (_req, res) =>
+      res.status(429).json({ message: 'Too many login attempts. Try again in a few minutes.' }),
+  })
+  app.use('/api/auth/login', loginLimiter)
+  app.use('/api', publicApiLimiter)
 
   app.get('/api/health', (_req, res) =>
     res.json({
