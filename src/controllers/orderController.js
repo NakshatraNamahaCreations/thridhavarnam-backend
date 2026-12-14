@@ -45,8 +45,105 @@ function stepToInternalStatus(step) {
 // restore + a Shiprocket cancel call, which must stay manual).
 const STATUS_RANK = { pending: 0, processing: 1, shipped: 2, delivered: 3 }
 
-exports.list = async (_req, res) => {
-  res.json(await Order.find().sort({ createdAt: -1 }))
+// Fields returned in the paged list view. Drops `address`, `razorpay`,
+// `payMethod`, `shipMethod`, `promoCode`, `subtotal`, `discount`,
+// `shippingFee`, `tax`, `total`, `email`, `phone` — the admin table never
+// renders those and including them per row inflated /orders to 166 kB and
+// 15 s on a mature store. `lineItems` stays (secondary search matches it),
+// `shiprocket` stays (row badge needs courier + awb for the tooltip).
+const LIST_PROJECTION = {
+  _id: 0,
+  __v: 0,
+  address: 0,
+  razorpay: 0,
+  payMethod: 0,
+  shipMethod: 0,
+  promoCode: 0,
+  subtotal: 0,
+  discount: 0,
+  shippingFee: 0,
+  tax: 0,
+  total: 0,
+  email: 0,
+  phone: 0,
+}
+
+const ALLOWED_STATUS = new Set(['pending', 'processing', 'shipped', 'delivered', 'cancelled'])
+
+// Mongo filter built from admin query params. `q` searches id, customer,
+// product, city, and lineItems.{productId,sku,name} — same surface the
+// client-side search covered before, now executed in Mongo so the whole
+// table doesn't have to cross the wire first.
+function buildListFilter({ q, status }) {
+  const filter = {}
+  if (status && ALLOWED_STATUS.has(status)) filter.status = status
+  if (q) {
+    const safe = String(q).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (safe) {
+      const rx = new RegExp(safe, 'i')
+      filter.$or = [
+        { id: rx },
+        { customer: rx },
+        { product: rx },
+        { city: rx },
+        { 'lineItems.productId': rx },
+        { 'lineItems.sku': rx },
+        { 'lineItems.name': rx },
+      ]
+    }
+  }
+  return filter
+}
+
+exports.list = async (req, res) => {
+  const { q = '', status = 'all' } = req.query
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1)
+  const rawPageSize = req.query.pageSize
+  const wantsAll = rawPageSize === 'all'
+  const pageSize = wantsAll
+    ? 0
+    : Math.min(100, Math.max(1, parseInt(rawPageSize, 10) || 10))
+
+  const filter = buildListFilter({ q, status: status === 'all' ? '' : status })
+
+  // Chip counts show totals for every order, not the filtered page — so
+  // the admin sees real pending/shipped/delivered volume while filtering.
+  // One aggregation covers all five buckets.
+  const statsPromise = Order.aggregate([
+    { $group: { _id: '$status', count: { $sum: 1 } } },
+  ])
+
+  const [total, rows, statsRaw] = await Promise.all([
+    Order.countDocuments(filter),
+    wantsAll
+      ? Order.find(filter, LIST_PROJECTION).sort({ createdAt: -1 }).lean()
+      : Order.find(filter, LIST_PROJECTION)
+          .sort({ createdAt: -1 })
+          .skip((page - 1) * pageSize)
+          .limit(pageSize)
+          .lean(),
+    statsPromise,
+  ])
+
+  const byStatus = {}
+  for (const s of ALLOWED_STATUS) byStatus[s] = 0
+  let allTotal = 0
+  for (const row of statsRaw) {
+    const k = row._id || 'pending'
+    byStatus[k] = row.count
+    allTotal += row.count
+  }
+
+  // Short-lived browser cache — the admin reopens /orders frequently and
+  // we don't want to re-aggregate on every mount.
+  res.set('Cache-Control', 'private, max-age=15')
+  res.json({
+    rows,
+    total,
+    page: wantsAll ? 1 : page,
+    pageSize: wantsAll ? rows.length : pageSize,
+    stats: { byStatus, all: allTotal },
+  })
 }
 
 // GET /api/orders/tracking — batched live Shiprocket statuses for the

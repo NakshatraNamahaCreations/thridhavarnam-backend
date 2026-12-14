@@ -82,27 +82,30 @@ const productSchema = new mongoose.Schema(
 productSchema.index({ createdAt: -1 })
 // Multikey indexes for the flags array and common filter fields.
 productSchema.index({ flags: 1 })
+// Dashboard top-5 best sellers sorts by sold desc; without this it runs a
+// full collection scan + in-memory sort every render.
+productSchema.index({ sold: -1 })
 
 const Product = mongoose.model('Product', productSchema)
 
-const Customer = mongoose.model(
-  'Customer',
-  new mongoose.Schema(
-    {
-      id: { type: String, unique: true, index: true },
-      name: String,
-      email: String,
-      phone: String,
-      city: String,
-      orders: { type: Number, default: 0 },
-      spent: { type: Number, default: 0 },
-      segment: { type: String, default: 'New' },
-      joined: String,
-      avatar: String,
-    },
-    opts
-  )
+const customerSchema = new mongoose.Schema(
+  {
+    id: { type: String, unique: true, index: true },
+    name: String,
+    email: String,
+    phone: String,
+    city: String,
+    orders: { type: Number, default: 0 },
+    spent: { type: Number, default: 0 },
+    segment: { type: String, default: 'New', index: true },
+    joined: String,
+    avatar: String,
+  },
+  opts
 )
+// Default admin sort is newest-first; without this a full scan runs on every list.
+customerSchema.index({ createdAt: -1 })
+const Customer = mongoose.model('Customer', customerSchema)
 
 const Category = mongoose.model(
   'Category',
@@ -237,20 +240,18 @@ const Story = mongoose.model(
   )
 )
 
-const Order = mongoose.model(
-  'Order',
-  new mongoose.Schema(
-    {
-      id: { type: String, unique: true, index: true },
-      customer: String,
-      avatar: String,
-      city: String,
-      product: String,
-      items: { type: Number, default: 1 },
-      amount: { type: Number, default: 0 },
-      status: { type: String, default: 'pending' },
-      payment: { type: String, default: 'pending' },
-      date: String,
+const orderSchema = new mongoose.Schema(
+  {
+    id: { type: String, unique: true, index: true },
+    customer: String,
+    avatar: String,
+    city: String,
+    product: String,
+    items: { type: Number, default: 1 },
+    amount: { type: Number, default: 0 },
+    status: { type: String, default: 'pending', index: true },
+    payment: { type: String, default: 'pending', index: true },
+    date: String,
 
       // Full storefront-order payload — populated when the order comes
       // from the checkout popup (POST /api/storefront/orders). The admin
@@ -311,41 +312,50 @@ const Order = mongoose.model(
         _id: false,
       },
 
-      // True when this order has decremented Product.stock + bumped
-      // Product.sold for its lineItems. Flipped by the storefront
-      // checkout flow, cleared by orderController when the order is
-      // cancelled or deleted so inventory rolls back exactly once.
-      // Admin-created orders (no lineItems) never set this true, so
-      // their delete/cancel skips the rollback.
-      inventoryApplied: { type: Boolean, default: false },
-    },
-    opts
-  )
+    // True when this order has decremented Product.stock + bumped
+    // Product.sold for its lineItems. Flipped by the storefront
+    // checkout flow, cleared by orderController when the order is
+    // cancelled or deleted so inventory rolls back exactly once.
+    // Admin-created orders (no lineItems) never set this true, so
+    // their delete/cancel skips the rollback.
+    inventoryApplied: { type: Boolean, default: false },
+  },
+  opts
 )
+// Default admin sort is newest-first; without this a full scan runs on every list.
+orderSchema.index({ createdAt: -1 })
+// Dashboard groups the last-14-days orders by `date` (stored as a
+// `YYYY-MM-DD` string). Without an index on it the range match is a full
+// collection scan.
+orderSchema.index({ date: 1 })
+const Order = mongoose.model('Order', orderSchema)
 
-const Payment = mongoose.model(
-  'Payment',
-  new mongoose.Schema(
-    {
-      id: { type: String, unique: true, index: true },
-      orderId: String,
-      customer: String,
-      avatar: String,
-      amount: { type: Number, default: 0 },
-      method: String,
-      status: { type: String, default: 'paid' },
-      date: String,
-      // Razorpay bookkeeping — populated by /razorpay/verify when the
-      // payment comes through Checkout. `razorpayPaymentId` is required
-      // to issue a real refund via the Razorpay API.
-      razorpayOrderId: String,
-      razorpayPaymentId: String,
-      razorpayRefundId: String,
-      refundedAt: Date,
-    },
-    opts
-  )
+const paymentSchema = new mongoose.Schema(
+  {
+    id: { type: String, unique: true, index: true },
+    orderId: { type: String, index: true },
+    customer: String,
+    avatar: String,
+    amount: { type: Number, default: 0 },
+    method: String,
+    status: { type: String, default: 'paid', index: true },
+    date: String,
+    // Razorpay bookkeeping — populated by /razorpay/verify when the
+    // payment comes through Checkout. `razorpayPaymentId` is required
+    // to issue a real refund via the Razorpay API.
+    razorpayOrderId: String,
+    razorpayPaymentId: String,
+    razorpayRefundId: String,
+    refundedAt: Date,
+  },
+  opts
 )
+// Default admin sort is newest-first; without this a full scan runs on every list.
+paymentSchema.index({ createdAt: -1 })
+// Dashboard groups last-14-days paid payments by `date` string; without an
+// index on it the range match is a full collection scan.
+paymentSchema.index({ status: 1, date: 1 })
+const Payment = mongoose.model('Payment', paymentSchema)
 
 const Coupon = mongoose.model(
   'Coupon',
@@ -369,5 +379,13 @@ const Coupon = mongoose.model(
     opts
   )
 )
+
+// Dashboard and list query indexes (non-unique).
+Order.schema.index({ createdAt: -1 })
+Order.schema.index({ status: 1 })
+Order.schema.index({ date: 1 })
+Payment.schema.index({ status: 1, date: 1 })
+Payment.schema.index({ createdAt: -1 })
+Customer.schema.index({ createdAt: -1 })
 
 module.exports = { Product, Customer, Category, Occasion, Story, Review, Banner, PriceBucket, Order, Payment, Coupon }

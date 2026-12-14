@@ -86,7 +86,7 @@ function startServer() {
   'https://admin.thridhavarnam.com',
   'https://www.thridhavarnam.com',
   'https://thridhavarnam.com',
-  'http://localhost:3001',
+  'http://localhost:3000',
   'http://localhost:5173'
 ]
 
@@ -127,6 +127,7 @@ app.use(
 
   app.use('/api/auth', require('./routes/authRoutes'))
   app.use('/api/products', cached, require('./routes/productRoutes'))
+  app.use('/api/dashboard', require('./routes/dashboardRoutes'))
   app.use('/api/customers', require('./routes/customerRoutes'))
   app.use('/api/enquiries', require('./routes/enquiryRoutes'))
   app.use('/api/categories', cached, require('./routes/categoryRoutes'))

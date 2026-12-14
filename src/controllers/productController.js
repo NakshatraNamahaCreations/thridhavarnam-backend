@@ -52,12 +52,118 @@ const LIST_EXCLUDE = {
   images: { $slice: 1 },
 }
 
-exports.list = async (_req, res) => {
-  // lean() returns plain JS objects, skipping Mongoose document hydration.
-  // The projection drops heavy accordion-only fields; Cache-Control lets
-  // the CDN / browser serve a stale copy while the next fetch is in flight.
-  res.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120')
-  res.json(await Product.find({}, LIST_EXCLUDE).sort({ createdAt: -1 }).lean())
+const ALLOWED_STATUS = new Set(['active', 'draft', 'out_of_stock'])
+
+// Build the Mongo filter from admin query params. `q` searches id, name,
+// weave, color, region — same surface the admin's client-side filter used
+// before the switch to server pagination.
+function buildListFilter({ q, category, status, stockStatus }) {
+  const filter = {}
+  if (category && category !== 'all') filter.category = category
+  if (status && ALLOWED_STATUS.has(status)) filter.status = status
+  if (stockStatus === 'out') filter.stock = { $lte: 0 }
+  else if (stockStatus === 'low') filter.stock = { $gt: 0, $lte: 5 }
+  else if (stockStatus === 'active') filter.stock = { $gt: 5 }
+  if (q) {
+    const safe = String(q).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (safe) {
+      const rx = new RegExp(safe, 'i')
+      filter.$or = [
+        { id: rx }, { name: rx }, { weave: rx }, { color: rx }, { region: rx },
+      ]
+    }
+  }
+  return filter
+}
+
+// Full-catalogue aggregate used by the Inventory + Categories + Occasions
+// pages. One `$group` pass computes every total the admin UI needs so those
+// pages don't have to ship the entire product list across the wire.
+async function computeProductStats() {
+  const [agg] = await Product.aggregate([
+    {
+      $group: {
+        _id: null,
+        total: { $sum: 1 },
+        units: { $sum: { $ifNull: ['$stock', 0] } },
+        value: { $sum: { $multiply: [{ $ifNull: ['$price', 0] }, { $ifNull: ['$stock', 0] }] } },
+        max: { $max: { $ifNull: ['$stock', 0] } },
+        low: { $sum: { $cond: [{ $and: [{ $gt: ['$stock', 0] }, { $lte: ['$stock', 5] }] }, 1, 0] } },
+        out: { $sum: { $cond: [{ $lte: [{ $ifNull: ['$stock', 0] }, 0] }, 1, 0] } },
+      },
+    },
+  ])
+
+  const byCategoryRaw = await Product.aggregate([
+    { $group: { _id: '$category', products: { $sum: 1 }, sold: { $sum: { $ifNull: ['$sold', 0] } } } },
+  ])
+  const byCategory = {}
+  for (const r of byCategoryRaw) byCategory[r._id || ''] = { products: r.products, sold: r.sold }
+
+  const byOccasionRaw = await Product.aggregate([
+    { $group: { _id: '$occasion', products: { $sum: 1 }, sold: { $sum: { $ifNull: ['$sold', 0] } } } },
+  ])
+  const byOccasion = {}
+  for (const r of byOccasionRaw) byOccasion[r._id || ''] = { products: r.products, sold: r.sold }
+
+  return {
+    total: agg?.total || 0,
+    units: agg?.units || 0,
+    value: agg?.value || 0,
+    max: agg?.max || 0,
+    low: agg?.low || 0,
+    out: agg?.out || 0,
+    byCategory,
+    byOccasion,
+  }
+}
+
+exports.list = async (req, res) => {
+  const { q = '', category = 'all', status = '', stockStatus = '' } = req.query
+  const rawPageSize = req.query.pageSize
+  const rawPage = req.query.page
+
+  // Backward compat: when no pagination/filter params are present, keep the
+  // original behavior and return the bare array. The public storefront and
+  // callers like Categories/Occasions count-reducers still get what they
+  // expect. Any admin page that wants server pagination opts in by passing
+  // page/pageSize.
+  const hasPagingParams =
+    rawPage != null || rawPageSize != null || q || category !== 'all' || status || stockStatus
+
+  if (!hasPagingParams) {
+    res.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120')
+    return res.json(await Product.find({}, LIST_EXCLUDE).sort({ createdAt: -1 }).lean())
+  }
+
+  const page = Math.max(1, parseInt(rawPage, 10) || 1)
+  const wantsAll = rawPageSize === 'all'
+  const pageSize = wantsAll
+    ? 0
+    : Math.min(100, Math.max(1, parseInt(rawPageSize, 10) || 12))
+
+  const filter = buildListFilter({ q, category, status, stockStatus })
+
+  const [total, rows, stats] = await Promise.all([
+    Product.countDocuments(filter),
+    wantsAll
+      ? Product.find(filter, LIST_EXCLUDE).sort({ createdAt: -1 }).lean()
+      : Product.find(filter, LIST_EXCLUDE)
+          .sort({ createdAt: -1 })
+          .skip((page - 1) * pageSize)
+          .limit(pageSize)
+          .lean(),
+    computeProductStats(),
+  ])
+
+  res.set('Cache-Control', 'private, max-age=15')
+  res.json({
+    rows,
+    total,
+    page: wantsAll ? 1 : page,
+    pageSize: wantsAll ? rows.length : pageSize,
+    stats,
+  })
 }
 
 exports.getOne = async (req, res) => {

@@ -3,8 +3,81 @@ const { nextId, today } = require('../utils/genId')
 const { getClient: getRazorpay } = require('./razorpayController')
 const { cancelOrder } = require('../services/orderCancel')
 
-exports.list = async (_req, res) => {
-  res.json(await Payment.find().sort({ createdAt: -1 }))
+const LIST_PROJECTION = {
+  _id: 0,
+  __v: 0,
+  razorpayOrderId: 0,
+  razorpayPaymentId: 0,
+  razorpayRefundId: 0,
+}
+const ALLOWED_STATUS = new Set(['pending', 'paid', 'refunded'])
+
+function buildListFilter({ q, status }) {
+  const filter = {}
+  if (status && ALLOWED_STATUS.has(status)) filter.status = status
+  if (q) {
+    const safe = String(q).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (safe) {
+      const rx = new RegExp(safe, 'i')
+      filter.$or = [
+        { id: rx }, { orderId: rx }, { customer: rx }, { method: rx },
+      ]
+    }
+  }
+  return filter
+}
+
+exports.list = async (req, res) => {
+  const { q = '', status = 'all' } = req.query
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1)
+  const rawPageSize = req.query.pageSize
+  const wantsAll = rawPageSize === 'all'
+  const pageSize = wantsAll
+    ? 0
+    : Math.min(100, Math.max(1, parseInt(rawPageSize, 10) || 10))
+
+  const filter = buildListFilter({ q, status: status === 'all' ? '' : status })
+
+  // Stat cards aggregate the full ledger (not the filtered page) so the
+  // admin always sees real collected/pending/refunded totals.
+  const statsPromise = Payment.aggregate([
+    {
+      $group: {
+        _id: '$status',
+        amount: { $sum: '$amount' },
+        count: { $sum: 1 },
+      },
+    },
+  ])
+
+  const [total, rows, statsRaw] = await Promise.all([
+    Payment.countDocuments(filter),
+    wantsAll
+      ? Payment.find(filter, LIST_PROJECTION).sort({ createdAt: -1 }).lean()
+      : Payment.find(filter, LIST_PROJECTION)
+          .sort({ createdAt: -1 })
+          .skip((page - 1) * pageSize)
+          .limit(pageSize)
+          .lean(),
+    statsPromise,
+  ])
+
+  const stats = { collected: 0, pending: 0, refunded: 0, count: 0 }
+  for (const row of statsRaw) {
+    stats.count += row.count
+    if (row._id === 'paid') stats.collected = row.amount
+    else if (row._id === 'pending') stats.pending = row.amount
+    else if (row._id === 'refunded') stats.refunded = row.amount
+  }
+
+  res.set('Cache-Control', 'private, max-age=15')
+  res.json({
+    rows,
+    total,
+    page: wantsAll ? 1 : page,
+    pageSize: wantsAll ? rows.length : pageSize,
+    stats,
+  })
 }
 
 exports.record = async (req, res) => {
