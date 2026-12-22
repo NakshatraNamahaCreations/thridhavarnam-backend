@@ -85,23 +85,35 @@ function mapShiprocketStatusToStep(statusRaw) {
 exports.place = async (req, res) => {
   const d = req.body || {}
 
-  const clientOrderId = String(d.id || '').trim()
+  // `d.id` is the client's locally-generated checkout key — used ONLY
+  // for idempotency (retry detection). It is NEVER the stored order id.
+  const clientRef = String(d.id || '').trim()
   const rpPaymentId = (d.razorpay && d.razorpay.paymentId) || ''
 
-  // Idempotency: a retry of the same checkout (same client-generated id
-  // AND same Razorpay paymentId, or same email for COD) returns the
-  // existing order without re-creating anything. Without this, a client
-  // retry after a timeout crashes on the Order.id unique-index with a
-  // duplicate-key error — the exact failure mode that leaves customers
-  // with a captured payment but no backend order record.
-  let collision = false
-  if (clientOrderId) {
-    const existing = await Order.findOne({ id: clientOrderId }).lean()
+  // Idempotency: return the existing order on a checkout retry so the
+  // storefront doesn't create duplicates if the user double-taps "Pay"
+  // or the network drops after success but before the response arrives.
+  //
+  // Razorpay path: match on paymentId (issued by Razorpay's server —
+  //   the one client-side value we can trust because /razorpay/verify
+  //   already validated the HMAC signature before the client calls here).
+  // COD / other path: match on clientRef + email so a retry of the same
+  //   session returns the existing order without a duplicate.
+  if (rpPaymentId) {
+    const existing = await Order.findOne({ 'razorpay.paymentId': rpPaymentId }).lean()
     if (existing) {
-      const existingRpId = (existing.razorpay && existing.razorpay.paymentId) || ''
-      const sameOwner = rpPaymentId
-        ? existingRpId === rpPaymentId
-        : String(existing.email || '').toLowerCase() === String(d.email || '').toLowerCase()
+      return res.json({
+        id: existing.id,
+        status: existing.status,
+        payment: existing.payment,
+        shiprocket: existing.shiprocket || null,
+        idempotent: true,
+      })
+    }
+  } else if (clientRef) {
+    const existing = await Order.findOne({ clientRef }).lean()
+    if (existing) {
+      const sameOwner = String(existing.email || '').toLowerCase() === String(d.email || '').toLowerCase()
       if (sameOwner) {
         return res.json({
           id: existing.id,
@@ -111,14 +123,12 @@ exports.place = async (req, res) => {
           idempotent: true,
         })
       }
-      // Rare: same id, different owner (client id collision). Fall
-      // through — mint a server-side id so we don't duplicate-key.
-      collision = true
-      console.warn('[storefront-order] client id collision for', clientOrderId, '— minting server id')
     }
   }
 
-  const id = (!collision && clientOrderId) || (await nextId(Order, 'ORD-'))
+  // Always mint a server-side order ID. The clientRef above is stored
+  // as a separate field for idempotency only — never as the primary id.
+  const id = await nextId(Order, 'ORD-')
   const customer = String(d.customer || '').trim()
   const address = d.address || {}
   const items = Array.isArray(d.lineItems) ? d.lineItems : []
@@ -172,6 +182,7 @@ exports.place = async (req, res) => {
     tax: Number(d.tax) || 0,
     total: Number(d.total) || 0,
     razorpay: d.razorpay || undefined,
+    clientRef: clientRef || undefined,
   })
 
   // Decrement inventory + bump the sold counter for every line item.

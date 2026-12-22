@@ -319,6 +319,11 @@ const orderSchema = new mongoose.Schema(
     // Admin-created orders (no lineItems) never set this true, so
     // their delete/cancel skips the rollback.
     inventoryApplied: { type: Boolean, default: false },
+
+    // Client-supplied checkout key — stored here for idempotency (retry
+    // detection) ONLY. Never used as the canonical order id. The primary
+    // `id` field above is always server-generated via nextId().
+    clientRef: { type: String, sparse: true, index: true },
   },
   opts
 )

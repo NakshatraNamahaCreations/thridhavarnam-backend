@@ -22,13 +22,24 @@ const isConfigured = () =>
 
 // PUT a buffer to Bunny Storage at the given path (no leading slash).
 // Returns the public CDN URL once the upload succeeds.
-async function uploadBuffer(path, buffer, contentType) {
+//
+// `options.cacheControl` is forwarded to Bunny as the object's stored
+// Cache-Control header, which the pull zone serves back verbatim. Since
+// our upload paths are random hex and never reused, callers should
+// pass `public, max-age=31536000, immutable` so browsers cache the
+// image for a year and never refetch for the same URL — eliminating
+// the refetch cost that was showing up as "cached bandwidth" on the
+// Bunny bill. Falls back to no header (Bunny-default behaviour) when
+// omitted so legacy callers aren't surprised.
+async function uploadBuffer(path, buffer, contentType, options = {}) {
   const url = `https://${STORAGE_HOST}/${STORAGE_ZONE}/${path}`
+  const headers = {
+    AccessKey: STORAGE_PASSWORD,
+    'Content-Type': contentType || 'application/octet-stream',
+  }
+  if (options.cacheControl) headers['Cache-Control'] = options.cacheControl
   await axios.put(url, buffer, {
-    headers: {
-      AccessKey: STORAGE_PASSWORD,
-      'Content-Type': contentType || 'application/octet-stream',
-    },
+    headers,
     maxBodyLength: Infinity,
     maxContentLength: Infinity,
   })
